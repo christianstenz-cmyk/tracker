@@ -239,20 +239,57 @@
   }
   li.card.done .type-tag { opacity: 0.55; }
 
-  .card-details {
+  .stats {
     display: flex;
-    gap: 18px;
-    margin-top: 10px;
+    flex-wrap: wrap;
+    gap: 6px 22px;
+    margin-top: 12px;
     padding-left: 36px;
     font-family: 'IBM Plex Mono', monospace;
-    font-size: 13px;
+  }
+  .stat {
+    display: flex;
+    align-items: baseline;
+    gap: 7px;
+  }
+  .stat-label {
+    font-size: 12px;
+    font-weight: 500;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
     color: var(--ink-dim);
   }
-  .card-details .num b {
-    color: var(--ink);
+  .stat-value {
+    font-size: 26px;
     font-weight: 600;
+    line-height: 1.1;
+    color: var(--ink);
   }
-  li.card.done .card-details, li.card.done .card-details .num b { color: var(--ink-faint); }
+  li.card.done .stat-label, li.card.done .stat-value { color: var(--ink-faint); }
+
+  .drag-handle {
+    width: 34px;
+    height: 34px;
+    margin: -6px -6px -6px 0;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ink-faint);
+    cursor: grab;
+    touch-action: none;
+    border-radius: 8px;
+  }
+  .drag-handle svg { width: 18px; height: 18px; pointer-events: none; }
+  .drag-handle:active { cursor: grabbing; }
+  .exercise-name { min-width: 0; }
+  li.card.dragging {
+    z-index: 5;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+    transition: box-shadow 0.15s ease;
+    opacity: 0.97;
+  }
+  ul.list.is-dragging li.card:not(.dragging) { transition: none; }
 
   .notes {
     margin-top: 8px;
@@ -347,6 +384,7 @@
 
   <footer class="reset-row" id="resetRow" style="display:none;">
     <button id="resetBtn">Clear checkmarks for this date</button>
+    <button id="resetOrderBtn">Reset order to sheet</button>
   </footer>
 
 </div>
@@ -555,17 +593,134 @@ function updateProgress(session) {
   const label = document.getElementById('progressLabel');
 }
 
+function orderKey(date) {
+  return `training-order:${date || 'unknown'}`;
+}
+
+function getSavedOrder(date) {
+  try {
+    const raw = localStorage.getItem(orderKey(date));
+    const arr = raw ? JSON.parse(raw) : null;
+    return Array.isArray(arr) ? arr : null;
+  } catch (e) { return null; }
+}
+
+function saveOrder(date, names) {
+  try { localStorage.setItem(orderKey(date), JSON.stringify(names)); } catch (e) { /* ignore */ }
+}
+
+function clearSavedOrder(date) {
+  try { localStorage.removeItem(orderKey(date)); } catch (e) { /* ignore */ }
+}
+
+// Reorders exercises to match a saved list of names. Exercises not in the
+// saved list (e.g. newly added in the sheet) keep their sheet order at the end.
+function applySavedOrder(exercises, saved) {
+  if (!saved || !saved.length) return exercises.slice();
+  const remaining = exercises.slice();
+  const result = [];
+  saved.forEach(name => {
+    const i = remaining.findIndex(e => e.exercise === name);
+    if (i > -1) result.push(remaining.splice(i, 1)[0]);
+  });
+  return result.concat(remaining);
+}
+
+function statHtml(label, value) {
+  if (!value || !String(value).trim()) return '';
+  return `<div class="stat"><span class="stat-label">${label}</span><span class="stat-value">${escapeHtml(value)}</span></div>`;
+}
+
+const GRIP_SVG = '<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="9" cy="6" r="1.8"/><circle cx="15" cy="6" r="1.8"/><circle cx="9" cy="12" r="1.8"/><circle cx="15" cy="12" r="1.8"/><circle cx="9" cy="18" r="1.8"/><circle cx="15" cy="18" r="1.8"/></svg>';
+
+function enableDragReorder(ul, date) {
+  let drag = null;
+  let rafId = null;
+
+  function onMove() {
+    if (!drag) return;
+    const li = drag.li;
+    li.style.transform = '';
+    let top = li.getBoundingClientRect().top;
+    const desiredTop = drag.clientY - drag.grabOffset;
+    const center = desiredTop + li.offsetHeight / 2;
+
+    let before = null;
+    const siblings = Array.from(ul.children).filter(x => x !== li);
+    for (const s of siblings) {
+      const r = s.getBoundingClientRect();
+      if (center < r.top + r.height / 2) { before = s; break; }
+    }
+    if (before !== li.nextElementSibling) {
+      ul.insertBefore(li, before);
+      top = li.getBoundingClientRect().top;
+    }
+    li.style.transform = `translateY(${desiredTop - top}px)`;
+  }
+
+  function autoScroll() {
+    if (!drag) return;
+    const edge = 90;
+    const y = drag.clientY;
+    let delta = 0;
+    if (y < edge) delta = -Math.ceil((edge - y) / 6);
+    else if (y > window.innerHeight - edge) delta = Math.ceil((y - (window.innerHeight - edge)) / 6);
+    if (delta) { window.scrollBy(0, delta); onMove(); }
+    rafId = requestAnimationFrame(autoScroll);
+  }
+
+  function endDrag() {
+    if (!drag) return;
+    const li = drag.li;
+    li.classList.remove('dragging');
+    li.style.transform = '';
+    ul.classList.remove('is-dragging');
+    if (rafId) cancelAnimationFrame(rafId);
+    rafId = null;
+    drag = null;
+    saveOrder(date, Array.from(ul.children).map(x => x.dataset.exercise));
+  }
+
+  ul.addEventListener('pointerdown', e => {
+    const handle = e.target.closest('.drag-handle');
+    if (!handle || !ul.contains(handle)) return;
+    const li = handle.closest('li.card');
+    e.preventDefault();
+    handle.setPointerCapture(e.pointerId);
+    drag = {
+      li,
+      pointerId: e.pointerId,
+      clientY: e.clientY,
+      grabOffset: e.clientY - li.getBoundingClientRect().top
+    };
+    li.classList.add('dragging');
+    ul.classList.add('is-dragging');
+    rafId = requestAnimationFrame(autoScroll);
+  });
+
+  ul.addEventListener('pointermove', e => {
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    drag.clientY = e.clientY;
+    onMove();
+  });
+
+  ul.addEventListener('pointerup', e => { if (drag && e.pointerId === drag.pointerId) endDrag(); });
+  ul.addEventListener('pointercancel', e => { if (drag && e.pointerId === drag.pointerId) endDrag(); });
+}
+
 function render(session) {
   currentDate = session.date;
+  const exercises = applySavedOrder(session.exercises, getSavedOrder(session.date));
+
   const metaParts = [];
   if (session.date) metaParts.push(`<span><b>${escapeHtml(session.date)}</b></span>`);
   if (session.week) metaParts.push(`<span>Week <b>${escapeHtml(session.week)}</b></span>`);
   if (session.training) metaParts.push(`<span>Session <b>${escapeHtml(session.training)}</b></span>`);
-  const doneCount = session.exercises.filter(e => getDone(session.date, e.exercise)).length;
-  metaParts.push(`<span><b>${doneCount}/${session.exercises.length}</b> done</span>`);
+  const doneCount = exercises.filter(e => getDone(session.date, e.exercise)).length;
+  metaParts.push(`<span><b>${doneCount}/${exercises.length}</b> done</span>`);
   metaRow.innerHTML = metaParts.join('');
 
-  if (!session.exercises.length) {
+  if (!exercises.length) {
     contentEl.innerHTML = '<div class="state-box">No exercises found for that date.</div>';
     resetRow.style.display = 'none';
     progressFill.style.width = '0%';
@@ -575,16 +730,15 @@ function render(session) {
   const ul = document.createElement('ul');
   ul.className = 'list';
 
-  session.exercises.forEach((ex, idx) => {
+  exercises.forEach(ex => {
     const li = document.createElement('li');
     li.className = 'card';
-    const done = getDone(session.date, ex.exercise);
-    if (done) li.classList.add('done');
+    if (getDone(session.date, ex.exercise)) li.classList.add('done');
     li.dataset.exercise = ex.exercise;
     const hue = hueForType(ex.type);
     if (hue !== null) li.style.setProperty('--type-hue', hue);
 
-    const setsReps = [ex.sets, ex.reps].filter(Boolean).join(' × ');
+    const stats = statHtml('Sets', ex.sets) + statHtml('Reps', ex.reps) + statHtml('Weight', ex.weight);
 
     li.innerHTML = `
       <div class="card-top">
@@ -593,22 +747,21 @@ function render(session) {
         </div>
         <div class="exercise-name">${escapeHtml(ex.exercise)}</div>
         ${ex.type ? `<div class="type-tag">${escapeHtml(ex.type)}</div>` : ''}
+        <div class="drag-handle" title="Drag to reorder" aria-label="Drag to reorder">${GRIP_SVG}</div>
       </div>
-      <div class="card-details">
-        ${setsReps ? `<div class="num">Sets × Reps <b>${escapeHtml(setsReps)}</b></div>` : ''}
-        ${ex.weight ? `<div class="num">Weight <b>${escapeHtml(ex.weight)}</b></div>` : ''}
-      </div>
+      ${stats ? `<div class="stats">${stats}</div>` : ''}
       ${ex.notes ? `<div class="notes">${escapeHtml(ex.notes)}</div>` : ''}
     `;
 
-    li.addEventListener('click', () => {
+    li.addEventListener('click', e => {
+      if (e.target.closest('.drag-handle')) return;
       const nowDone = !li.classList.contains('done');
       li.classList.toggle('done', nowDone);
       setDone(session.date, ex.exercise, nowDone);
       updateProgress(session);
-      const doneNow = session.exercises.filter(e => getDone(session.date, e.exercise)).length;
+      const doneNow = exercises.filter(x => getDone(session.date, x.exercise)).length;
       const label = metaRow.querySelector('span:last-child');
-      if (label) label.innerHTML = `<b>${doneNow}/${session.exercises.length}</b> done`;
+      if (label) label.innerHTML = `<b>${doneNow}/${exercises.length}</b> done`;
     });
 
     ul.appendChild(li);
@@ -616,6 +769,7 @@ function render(session) {
 
   contentEl.innerHTML = '';
   contentEl.appendChild(ul);
+  enableDragReorder(ul, session.date);
   resetRow.style.display = 'block';
   updateProgress(session);
 }
@@ -709,6 +863,13 @@ refreshBtn.addEventListener('click', load);
 
 dateSelect.addEventListener('change', () => {
   render(buildSession(dateSelect.value));
+});
+
+document.getElementById('resetOrderBtn').addEventListener('click', () => {
+  if (currentDate) {
+    clearSavedOrder(currentDate);
+    render(buildSession(currentDate));
+  }
 });
 
 document.getElementById('resetBtn').addEventListener('click', () => {
